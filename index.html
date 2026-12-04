@@ -1328,9 +1328,51 @@ function adAliasResolve(name, lvl) {
   }
   return cur;
 }
+// Перейменування кампанії видно і БЕЗ журналу кабінету: у рядках витрат лежить
+// `campaign_id`, а назва в них — та, що була на момент вивантаження. Той самий id під
+// двома назвами і є перейменування; поточна — у найсвіжішого дня. Журнал цього не
+// ловив: заявки лишались на старій назві, витрати їхали на нову, і кампанія ставала
+// двома рядками — з витратами без заявок і з заявками без витрат (Артем, 04.12.2026,
+// «[OTHA] 03.12 | Leads | CBO | 30$ → 40$ | Quiz 1 - Interest»).
+// Догрузка витрат («за 2 дні», «3 місяці») старі дні не чіпає — саме тому історія назв
+// у файлі є. Виведене кладемо в ту саму мапу, що журнал, і зберігаємо: після повного
+// оновлення витрат усі рядки їдуть під поточною назвою, і виводити стане нізвідки.
+function learnRenamesFromSpend() {
+  const byId = {};
+  getSpendData(false).forEach(s => {
+    const id = String(s.campaign_id || '').trim(), nm = (s.campaign || '').trim();
+    if (!id || !nm) return;
+    const v = byId[id] || (byId[id] = { names: {}, last: '', lastDay: {} });
+    v.names[nm.toLowerCase()] = nm;
+    const d = s.date || '';
+    if (d > v.last) { v.last = d; v.lastDay = {}; }
+    if (d === v.last) v.lastDay[nm.toLowerCase()] = nm;
+  });
+  const learned = {};
+  Object.values(byId).forEach(v => {
+    // Кілька назв в ОДИН найсвіжіший день — що з них поточна, невідомо; вигадувати
+    // не можна, бо аліас підмінить назву живої кампанії чужою. Перейменування видно
+    // інакше: стара назва на ранніх днях, нова — на пізніх.
+    const cur = Object.keys(v.lastDay);
+    if (cur.length !== 1) return;
+    Object.keys(v.names).forEach(k => { if (k !== cur[0]) learned[k] = v.lastDay[cur[0]]; });
+  });
+  if (!Object.keys(learned).length) return 0;
+  let raw = {};
+  try { raw = JSON.parse(localStorage.getItem(AD_ALIAS_KEY) || '{}'); } catch (e) {}
+  // Журнал кабінету головніший за виведене: там стара назва прийшла з самого FB.
+  const camp = { ...learned, ...(raw.camp || {}) };
+  const added = Object.keys(camp).length - Object.keys(raw.camp || {}).length;
+  try {
+    localStorage.setItem(AD_ALIAS_KEY, JSON.stringify({ ts: Date.now(), ...raw, camp }));
+  } catch (e) {}
+  _adAliasCache = undefined;
+  return added;
+}
 // Зводимо назви ОДИН раз після завантаження даних, а не на кожен рендер: назва —
 // ключ групування в усіх таблицях, фільтрах і бейджах, перераховувати її там дорого.
 function applyAdAliases() {
+  learnRenamesFromSpend();
   const maps = adAliasMaps();
   if (!Object.values(maps).some(m => Object.keys(m).length)) return 0;
   let n = 0;
@@ -2858,6 +2900,10 @@ function renderPeriodDim(d, cfg) {
         if(!mx[pk][mgr]) mx[pk][mgr]={n:0, ...emptyCats()};
         mx[pk][mgr][normCat(r.category, r.status, r.id)]++;
         mx[pk][mgr].n++;
+        // Дублі — щоб ціна по періодах ділилась на той самий дільник, що в таблиці
+        // розрізу: унікальні заявки. Без цього Ленди давали по періодах одне число,
+        // а у своїй же таблиці інше.
+        if (isDup(r)) mx[pk][mgr].dup++;
       });
       // Ленди малюють період інакше — таблицею «розріз × періоди», як у «По днях».
       if (cfg.periodTable) { cfg.periodTable({el:timeWrap, keys:mgrs, periods, pLbl:pLbl2, mx, pkOf}); return; }
@@ -2939,7 +2985,8 @@ function renderLands(d) {
         spend[LAND_UNALLOC.toLowerCase()] = left;
       }
       return renderDimTable(id, sk, map, spend, aMap, SPEND_FILES.length > 0, null,
-        w && {lbl:w.lbl, map:groupLand(w.rows), spend:buildLandSpendMap(w.from, w.to)});
+        w && {lbl:w.lbl, map:groupLand(w.rows), spend:buildLandSpendMap(w.from, w.to)},
+        null, buildLandLpvMap(), {cplUnique:true});
     },
   });
 }
@@ -3064,9 +3111,13 @@ function buildLandByAdset() {
 // Друге — карта «адсет → ленд» із самих заявок CRM; вона бере рядки витрат, по
 // яких лог нічого не дав.
 // pkOf(isoДата) → ключ періоду; один прохід по витратах на всі періоди.
+// fld — яке поле рядка витрат розкладати: `spend` або `lpv` (перегляди). Перегляди
+// йдуть тією самою часткою заходів, що гроші: FB не знає, який ленд віддав
+// розподільник, тому іншого способу розділити їх між лендами немає.
 function buildLandSpendByPeriod(pkOf,
                                 fromISO = document.getElementById('f-from').value,
-                                toISO   = document.getElementById('f-to').value) {
+                                toISO   = document.getElementById('f-to').value,
+                                fld = 'spend') {
   const nk = s => (s || '').trim().toLowerCase();
   const vis = getLandVisits();
   const key2name = {};
@@ -3086,7 +3137,7 @@ function buildLandSpendByPeriod(pkOf,
   const campDay = {}, idByName = {};
   rows.forEach(s => {
     const k = s.date + '|' + campKey(s);
-    campDay[k] = (campDay[k] || 0) + s.spend;
+    campDay[k] = (campDay[k] || 0) + (s[fld] || 0);
     const nm = nk(s.campaign);
     if (nm && s.campaign_id) (idByName[nm] = idByName[nm] || new Set()).add(s.campaign_id);
   });
@@ -3131,13 +3182,21 @@ function buildLandSpendByPeriod(pkOf,
     const a = nk(s.adset);
     if (!a) return;
     const land = byAdset.pair[nk(s.campaign) + '||' + a] || byAdset.adset[a];
-    if (land) add(s.date, land, s.spend);
+    if (land) add(s.date, land, s[fld] || 0);
   });
   return out;
 }
 
 function buildLandSpendMap(fromISO, toISO) {
   return buildLandSpendByPeriod(() => '_', fromISO, toISO)['_'] || {};
+}
+
+// Перегляди по ленду. Нулі викидаються: старі файли витрат поля `lpv` не мають, і
+// порожня карта прибирає колонки «Перегляди» з CR зовсім — замість стовпця нулів.
+function buildLandLpvMap(fromISO, toISO) {
+  const m = buildLandSpendByPeriod(() => '_', fromISO, toISO, 'lpv')['_'] || {};
+  Object.keys(m).forEach(k => { if (!(m[k] > 0)) delete m[k]; });
+  return m;
 }
 
 // Скільки витрат періоду не лягло на жоден ленд: лог по цій кампанії й дню нічого
@@ -3160,8 +3219,10 @@ const LAND_PERIOD_METRICS = [
   {key:'A',     label:'A-ліди',      cur:false},
   {key:'pct_a', label:'% A',         cur:false},
   {key:'sp',    label:'Витрати',     cur:true},
-  {key:'cpl',   label:'Ціна ліда',   cur:true},
+  {key:'cpl',   label:'Ціна заявки', cur:true},
   {key:'cplA',  label:'Ціна A-ліда', cur:true},
+  {key:'lpv',   label:'Перегляди',   cur:false},
+  {key:'cr',    label:'CR %',        cur:false},
 ];
 const LAND_PERIOD_CAP = 26;
 
@@ -3172,16 +3233,22 @@ function renderLandPeriodTable(ctx) {
     ? window._lndPeriodMetric : 'n';
   const mc = LAND_PERIOD_METRICS.find(m => m.key === metric);
   const spP = buildLandSpendByPeriod(pkOf);
+  const vwP = buildLandSpendByPeriod(pkOf, undefined, undefined, 'lpv');
   const nk  = s => (s || '').trim().toLowerCase();
   const sp  = (k, p) => spP[p]?.[nk(k)] || 0;
+  const vw  = (k, p) => vwP[p]?.[nk(k)] || 0;
+  // Дільник ціни — унікальні заявки (CPL_ONE_LBL), той самий, що в таблиці лендів.
+  const uq  = v => (v?.n || 0) - (v?.dup || 0);
   const val = (k, p) => {
-    const v = mx[p]?.[k], s = sp(k, p);
+    const v = mx[p]?.[k], s = sp(k, p), w = vw(k, p);
     if (metric === 'n')     return v?.n || 0;
     if (metric === 'A')     return v?.A || 0;
     if (metric === 'pct_a') return v?.n ? +((v.A || 0) / v.n * 100).toFixed(1) : 0;
     if (metric === 'sp')    return Math.round(s);
-    if (metric === 'cpl')   return (v?.n && s) ? +(s / v.n).toFixed(2) : 0;
+    if (metric === 'cpl')   return (uq(v) && s) ? +(s / uq(v)).toFixed(2) : 0;
     if (metric === 'cplA')  return (v?.A && s) ? +(s / v.A).toFixed(2) : 0;
+    if (metric === 'lpv')   return Math.round(w);
+    if (metric === 'cr')    return (v?.n && w) ? +(v.n / w * 100).toFixed(1) : 0;
     return 0;
   };
   // Підсумок рядка — не сума комірок: ціну й відсоток треба рахувати від сум,
@@ -3189,16 +3256,20 @@ function renderLandPeriodTable(ctx) {
   const rowTot = k => {
     const sum = f => periods.reduce((a, p) => a + f(p), 0);
     const n = sum(p => mx[p]?.[k]?.n || 0), a = sum(p => mx[p]?.[k]?.A || 0), s = sum(p => sp(k, p));
+    const u = n - sum(p => mx[p]?.[k]?.dup || 0), w = sum(p => vw(k, p));
     if (metric === 'n')     return n;
     if (metric === 'A')     return a;
     if (metric === 'pct_a') return n ? +(a / n * 100).toFixed(1) : 0;
     if (metric === 'sp')    return Math.round(s);
-    if (metric === 'cpl')   return (n && s) ? +(s / n).toFixed(2) : 0;
+    if (metric === 'cpl')   return (u && s) ? +(s / u).toFixed(2) : 0;
     if (metric === 'cplA')  return (a && s) ? +(s / a).toFixed(2) : 0;
+    if (metric === 'lpv')   return Math.round(w);
+    if (metric === 'cr')    return (n && w) ? +(n / w * 100).toFixed(1) : 0;
     return 0;
   };
   const disp = v => !v ? '·' : mc.cur ? '$' + (metric === 'sp' ? Math.round(v).toLocaleString('en-US') : v.toFixed(1))
-                                      : metric === 'pct_a' ? v.toFixed(1) + '%' : v;
+                                      : (metric === 'pct_a' || metric === 'cr') ? v.toFixed(1) + '%'
+                                      : metric === 'lpv' ? Math.round(v).toLocaleString('en-US') : v;
   const show = periods.length <= LAND_PERIOD_CAP ? periods : periods.slice(-LAND_PERIOD_CAP);
   const ordered = [...keys].sort((a, b) => rowTot(b) - rowTot(a));
   let maxVal = 1;
@@ -3245,6 +3316,10 @@ function cplACell(v, color='var(--a)') {
 
 
 const CPL_U_LBL = '<span title="Ціна унікального ліда: витрати ÷ ліди без дублів">CPL унік. $</span>';
+// Ленди: та сама формула, що в панелі конвеєра (`cplOf` у lead-router/src/store.js) —
+// витрати ÷ унікальні заявки. Власник читає ціну ленда у двох місцях, і два різні
+// дільники давали розбіжність ~15% (Артем, 01.12.2026).
+const CPL_ONE_LBL = '<span title="Ціна заявки: витрати ÷ унікальні заявки — та сама формула, що в панелі конвеєра">Ціна заявки $</span>';
 
 // Конверсія перегляду лендінга в заявку. Знаменник — `landing_page_view` з FB,
 // чисельник — усі заявки рядка разом із дублями: дубль — це теж надіслана форма.
@@ -3276,20 +3351,24 @@ function last7() {
 }
 
 // v — кошик groupCat за 7 днів, sp — витрати за ті ж 7 днів.
-function metrics7(v = {}, sp = 0) {
+// uniqCpl — ділити ціну на унікальні заявки (Ленди: формула конвеєра, див. CPL_ONE).
+function metrics7(v = {}, sp = 0, uniqCpl = false) {
   const t = catTotal(v), u = t - (v.dup||0), a = v.A||0;
+  const den = uniqCpl ? u : t;
   return { a7:a, pA7: t?+(a/t*100).toFixed(1):0,
-           cpl7:(t&&sp)?sp/t:0, cplU7:(u&&sp)?sp/u:0, cplA7:(a&&sp)?sp/a:0 };
+           cpl7:(den&&sp)?sp/den:0, cplU7:(u&&sp)?sp/u:0, cplA7:(a&&sp)?sp/a:0 };
 }
 
 // Діапазон дат — у кнопці та в title, а не в заголовках, щоб колонки не роздувались.
 // lbl порожній — вікна «7 днів» для цього розрізу немає (Менеджери, Програні).
-function makeDimTable(containerId, cols, rows, stateKey, lbl) {
+function makeDimTable(containerId, cols, rows, stateKey, lbl, opts = {}) {
   if (lbl && _show7d) {
     const t = `title="Останні 7 днів: ${lbl}"`;
-    cols.push({key:'cpl7',  label:`<span ${t}>CPL·7д</span>`, sep:true, fn:r=>cplCell(r.cpl7)},
-              {key:'cplU7', label:`<span ${t}>CPL унік·7д</span>`,     fn:r=>cplCell(r.cplU7)},
-              {key:'cplA7', label:`<span ${t}>CPL-A·7д</span>`,        fn:r=>cplACell(r.cplA7)},
+    cols.push({key:'cpl7',  label:`<span ${t}>CPL·7д</span>`, sep:true, fn:r=>cplCell(r.cpl7)});
+    // Дільник уже унікальні заявки — друга колонка повторювала б першу цифру.
+    if (!opts.cplUnique)
+      cols.push({key:'cplU7', label:`<span ${t}>CPL унік·7д</span>`,   fn:r=>cplCell(r.cplU7)});
+    cols.push({key:'cplA7', label:`<span ${t}>CPL-A·7д</span>`,        fn:r=>cplACell(r.cplA7)},
               {key:'pA7',   label:`<span ${t}>%A·7д</span>`,           fn:r=>barCell(r.a7, r.pA7, 'var(--a)')});
   }
   const noStates = NO_STATE_DIMS.has(stateKey);
@@ -3370,15 +3449,19 @@ function buildDimDays(d) {
 
 // Значення метрики за ОДИН день. Ціна береться за той самий день, не за період.
 function dimDayVal(dayMap, spendMap, key, dk, metric) {
-  const v = dayMap[key]?.[dk]; if (!v) return 0;
-  if (metric === 'n')     return v.n;
-  if (metric === 'A')     return v.A;
-  if (metric === 'B')     return v.B || 0;
-  if (metric === 'pct_a') return v.n ? +((v.A||0)/v.n*100).toFixed(1) : 0;
+  const v = dayMap[key]?.[dk];
+  if (metric === 'n')     return v?.n || 0;
+  if (metric === 'A')     return v?.A || 0;
+  if (metric === 'B')     return v?.B || 0;
+  if (metric === 'pct_a') return v?.n ? +((v.A||0)/v.n*100).toFixed(1) : 0;
   const sp = spendMap[(key||'').trim().toLowerCase()]?.[dk] || 0;
-  if (metric === 'cpl')  return (v.n && sp)       ? +(sp/v.n).toFixed(2) : 0;
-  if (metric === 'cplA') return (v.A && sp)       ? +(sp/v.A).toFixed(2) : 0;
-  if (metric === 'cplB') return ((v.B||0) && sp)  ? +(sp/v.B).toFixed(2) : 0;
+  // Заявок того дня нема, а гроші витрачені — ціна дня = вся витрата (Артем, 30.11.2026).
+  // Ділення дало б нуль, і день із витратами читався б як «безкоштовна заявка»,
+  // тобто найкращий на графіку. Нуль лишається тільки там, де нема й витрат.
+  const price = den => den ? +(sp/den).toFixed(2) : +sp.toFixed(2);
+  if (metric === 'cpl')  return price(v?.n || 0);
+  if (metric === 'cplA') return price(v?.A || 0);
+  if (metric === 'cplB') return price(v?.B || 0);
   return 0;
 }
 
@@ -3499,7 +3582,9 @@ function renderDimDayChart(d, block, dim) {
 // extra — необов'язкова карта {lost} по назві розрізу: домальовує «Програні» і
 // «Програні %». Потрібне поки лише в областях, тому не вбудовано в groupCat:
 // там кошик — категорії, а не статуси.
-function renderDimTable(containerId, stateKey, map, spendMap, aMap, forceSpend=false, statusMap=null, w7=null, extra=null, lpvMap=null) {
+// opts.cplUnique — ціна заявки рахується на унікальні заявки, як у панелі конвеєра
+// (див. CPL_ONE). Потрібне Лендам: там ту саму ціну власник читає у двох місцях.
+function renderDimTable(containerId, stateKey, map, spendMap, aMap, forceSpend=false, statusMap=null, w7=null, extra=null, lpvMap=null, opts={}) {
   const hasSpend = forceSpend || (spendMap && Object.keys(spendMap).length > 0);
   const nk = s => (s||'').trim().toLowerCase();
   const rows = Object.entries(map).map(([name,v])=>{
@@ -3518,9 +3603,10 @@ function renderDimTable(containerId, stateKey, map, spendMap, aMap, forceSpend=f
             pC:t?+(v.C/t*100).toFixed(1):0, pN:t?+(non/t*100).toFixed(1):0,
             pU:t?+(unp/t*100).toFixed(1):0, pNa:t?+(nans/t*100).toFixed(1):0,
             pW:t?+(wrk/t*100).toFixed(1):0,
-            sp, cpl: (t&&sp)?sp/t:0, cplU: (uniq&&sp)?sp/uniq:0, cplA: (aLeads&&sp)?sp/aLeads:0,
+            sp, cpl: ((opts.cplUnique?uniq:t)&&sp)?sp/(opts.cplUnique?uniq:t):0,
+            cplU: (uniq&&sp)?sp/uniq:0, cplA: (aLeads&&sp)?sp/aLeads:0,
             cplB: (bLeads&&sp)?sp/bLeads:0,
-            ...metrics7(w7?.map[name], w7?.spend[nk(name)]) };
+            ...metrics7(w7?.map[name], w7?.spend[nk(name)], opts.cplUnique) };
   });
   const cols=[];
   if (_pickMode[stateKey] && PICK_DIMS[stateKey])
@@ -3550,18 +3636,20 @@ function renderDimTable(containerId, stateKey, map, spendMap, aMap, forceSpend=f
   }
   if (hasSpend) {
     cols.push({key:'sp',   label:'Витрати $', sep:true,  fn:r=>spendCell(r.sp)});
-    cols.push({key:'cpl',  label:'CPL $',               fn:r=>cplCell(r.cpl)});
-    cols.push({key:'cplU', label:CPL_U_LBL,             fn:r=>cplCell(r.cplU)});
+    cols.push({key:'cpl',  label: opts.cplUnique ? CPL_ONE_LBL : 'CPL $', fn:r=>cplCell(r.cpl)});
+    // Дільник уже унікальні заявки — колонка «CPL унік» повторювала б цифру.
+    if (!opts.cplUnique)
+      cols.push({key:'cplU', label:CPL_U_LBL,           fn:r=>cplCell(r.cplU)});
     cols.push({key:'cplA', label:'CPL A $',             fn:r=>cplACell(r.cplA)});
     cols.push({key:'cplB', label:'CPL B $',             fn:r=>cplACell(r.cplB,'var(--b)')});
   }
-  // Перегляди і CR є лише там, куди передали карту переглядів: Кампанії і Крео. Областям,
-  // Лендам і Менеджерам вона не передається — там знаменник не збігається з ключем FB.
+  // Перегляди і CR є лише там, куди передали карту переглядів: Кампанії, Крео і Ленди.
+  // Областям і Менеджерам вона не передається — там знаменник не збігається з ключем FB.
   if (lpvMap && Object.keys(lpvMap).length) {
     cols.push({key:'lpv', label:LPV_LBL, sep:true, fn:r=>lpvCell(r.lpv)});
     cols.push({key:'cr',  label:CR_LBL,            fn:r=>crCell(r.cr)});
   }
-  makeDimTable(containerId, cols, rows, stateKey, w7 ? w7.lbl : '');
+  makeDimTable(containerId, cols, rows, stateKey, w7 ? w7.lbl : '', opts);
 }
 
 // Adset-specific table: Campaign + Adset as separate columns
@@ -6906,11 +6994,57 @@ async function startCRMSync(mode) {
   const _sseActive = [], _sseLost = [];
   const es = new EventSource(apiUrl(proxyUrl, '/api/sync' + syncParam + sep + 'ngrok-skip-browser-warning=true'));
 
+  // Сервер може замовкнути, не закривши потік: EventSource тоді чекає вічно, кнопки
+  // лишаються сірими, і зі сторони це «висить» (Артем, 04.12.2026 — екран стояв на
+  // «Оновлені: 21/21» без руху). Keepalive сервера — SSE-коментар, в onmessage він не
+  // приходить, тому таймер рахує саме події: за SILENCE_MS без жодної рвемо самі й
+  // кажемо, на якому етапі замовкло. Поріг більший за найдовшу паузу між подіями —
+  // звід із кешем і запис знімка (секунди), а передача рядків шле лічильник.
+  const SILENCE_MS = window._sseSilenceMs || 120000;
+  let _lastLabel = 'старті', _wd = null;
+  const _wdStop = () => { if (_wd) { clearTimeout(_wd); _wd = null; } };
+  // Один вихід на обидва обриви: і на onerror, і на мовчання — часткові дані
+  // зберігаються однаково, інакше половина синку пропадала б у тиші.
+  const _bail = (txt) => {
+    _wdStop();
+    es.close();
+    setCRMProgress(-1);
+    enableSyncBtns();
+    if (_sseActive.length + _sseLost.length > 0) {
+      const _mergeArr = (existing, fresh) => {
+        const map = {};
+        existing.forEach(r => { if (r.id) map[r.id] = r; });
+        fresh.forEach(r => { if (r.id) map[r.id] = r; });
+        return Object.values(map);
+      };
+      const mA = _mergeArr(activeFileData.slice(), _sseActive);
+      const mL = _mergeArr(lostFileData.slice(), _sseLost);
+      activeFileData.length = 0; lostFileData.length = 0;
+      mA.forEach(r => activeFileData.push(r));
+      mL.forEach(r => lostFileData.push(r));
+      mergeData();
+      const tot = activeFileData.length + lostFileData.length;
+      localStorage.setItem('crm_last_sync_ts', Date.now().toString());
+      localStorage.setItem('crm_last_sync_count', tot.toString());
+      updateLastSyncDisplay();
+      setCRMStatus('⚠ Перервано — частково оновлено (' + tot + ')', 'var(--muted)');
+    } else {
+      setCRMStatus(txt, 'var(--muted)');
+    }
+  };
+  const _wdBump = () => {
+    _wdStop();
+    _wd = setTimeout(() => _bail('⚠ Сервер замовк на «' + _lastLabel + '» — перервано'), SILENCE_MS);
+  };
+  _wdBump();
+
   es.onmessage = function(e) {
+    _wdBump();
     try {
       const msg = JSON.parse(e.data);
 
       if (msg.type === 'progress') {
+        _lastLabel = msg.label || _lastLabel;
         setCRMStatus(msg.label, 'var(--muted)');
         setCRMProgress(msg.pct || 0);
         return;
@@ -6922,6 +7056,7 @@ async function startCRMSync(mode) {
       // data_won проксі ще надсилає — дашборд оплати не рахує, чанк просто ігнорується.
 
       if (msg.type === 'done_signal') {
+        _wdStop();
         es.close();
         setCRMProgress(99);
 
@@ -7015,6 +7150,7 @@ async function startCRMSync(mode) {
       }
 
       if (msg.type === 'error') {
+        _wdStop();
         es.close();
         setCRMStatus('❌ ' + msg.message, 'var(--lost)');
         setCRMProgress(-1);
@@ -7025,36 +7161,9 @@ async function startCRMSync(mode) {
   };
 
   es.onerror = function() {
-    es.close();
-    setCRMProgress(-1);
-    enableSyncBtns();
-    // Якщо встигли отримати часткові дані — зберігаємо їх
-    if (_sseActive.length + _sseLost.length > 0) {
-      const _mergeArr = (existing, fresh) => {
-        const map = {};
-        existing.forEach(r => { if (r.id) map[r.id] = r; });
-        fresh.forEach(r => { if (r.id) map[r.id] = r; });
-        return Object.values(map);
-      };
-      const mA = _mergeArr(activeFileData.slice(), _sseActive);
-      const mL = _mergeArr(lostFileData.slice(), _sseLost);
-      activeFileData.length = 0; lostFileData.length = 0;
-      mA.forEach(r => activeFileData.push(r));
-      mL.forEach(r => lostFileData.push(r));
-      mergeData();
-      const tot = activeFileData.length + lostFileData.length;
-      localStorage.setItem('crm_last_sync_ts', Date.now().toString());
-      localStorage.setItem('crm_last_sync_count', tot.toString());
-      updateLastSyncDisplay();
-      setCRMStatus('⚠ Перервано — частково оновлено (' + tot + ')', 'var(--muted)');
-    } else {
-      // Нічого не отримали — показуємо кеш без помилки
-      const pu = getCRMProxyUrl();
-      setCRMStatus(
-        _isLocalProxy(pu) ? '⚠ Сервер не відповідає. Запусти crm_proxy.py' : '⚠ Перервано — дані з кешу',
-        'var(--muted)'
-      );
-    }
+    const pu = getCRMProxyUrl();
+    _bail(_isLocalProxy(pu) ? '⚠ Сервер не відповідає. Запусти crm_proxy.py'
+                            : '⚠ Перервано — дані з кешу');
   };
 }
 
